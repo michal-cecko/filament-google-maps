@@ -1,5 +1,36 @@
 import { setOptions, importLibrary } from "@googlemaps/js-api-loader";
 
+/**
+ * Convert a `google.maps.places.Place` (new API, camelCase) into the legacy
+ * `PlaceResult` shape (snake_case `address_components`, nested `geometry`,
+ * `name`, `formatted_address`) consumed by this file's existing handlers.
+ * Lets us migrate to PlaceAutocompleteElement without touching the rest of
+ * the codebase.
+ */
+function normalizePlace(place) {
+    if (!place) {
+        return {};
+    }
+
+    const addressComponents = (place.addressComponents || []).map((component) => ({
+        short_name: component.shortText,
+        long_name: component.longText,
+        types: component.types,
+    }));
+
+    return {
+        address_components: addressComponents,
+        formatted_address: place.formattedAddress,
+        name: place.displayName,
+        place_id: place.id,
+        photos: place.photos,
+        geometry: {
+            location: place.location,
+            viewport: place.viewport,
+        },
+    };
+}
+
 export default function filamentGoogleMapsField(
     {
         apiKey,
@@ -163,44 +194,63 @@ export default function filamentGoogleMapsField(
                         true
                     );
 
-                    const geocompleteOptions = {
-                        fields: placeFields,
-                        strictBounds: false,
-                        types: types,
-                    };
+                    const { PlaceAutocompleteElement } = await importLibrary("places");
 
-                    const gAutocomplete = new google.maps.places.Autocomplete(
-                        geoComplete,
-                        geocompleteOptions
-                    );
-
-                    gAutocomplete.setComponentRestrictions({
-                        country: countries,
+                    const placeAutocomplete = new PlaceAutocompleteElement({
+                        includedRegionCodes: Array.isArray(countries) && countries.length > 0
+                            ? countries
+                            : undefined,
+                        types: Array.isArray(types) && types.length > 0 ? types : undefined,
                     });
 
-                    gAutocomplete.addListener("place_changed", () => {
-                        const place = gAutocomplete.getPlace();
+                    // Hide the original Livewire-bound input and render the
+                    // PlaceAutocompleteElement (a Web Component) in its place.
+                    // The hidden input remains in the DOM for state binding.
+                    geoComplete.style.display = "none";
+                    geoComplete.parentNode.insertBefore(placeAutocomplete, geoComplete);
 
-                        if (!place.geometry || !place.geometry.location) {
+                    placeAutocomplete.addEventListener("gmp-select", async (event) => {
+                        const placePrediction = event.placePrediction;
+                        if (!placePrediction) {
+                            return;
+                        }
+
+                        const place = placePrediction.toPlace();
+                        await place.fetchFields({
+                            fields: [
+                                "addressComponents",
+                                "formattedAddress",
+                                "location",
+                                "viewport",
+                                "displayName",
+                                ...(hasPlaceUpdatedUsing ? ["photos"] : []),
+                            ],
+                        });
+
+                        // Normalize new Places API (camelCase) into the legacy
+                        // shape so the rest of this file keeps working.
+                        const normalized = normalizePlace(place);
+
+                        if (!normalized.geometry || !normalized.geometry.location) {
                             window.alert(
-                                "No details available for input: '" + place.name + "'"
+                                "No details available for input: '" + (normalized.name || "") + "'"
                             );
                             return;
                         }
 
-                        if (place.geometry.viewport) {
-                            map.fitBounds(place.geometry.viewport);
+                        if (normalized.geometry.viewport) {
+                            map.fitBounds(normalized.geometry.viewport);
                         } else {
-                            map.setCenter(place.geometry.location);
+                            map.setCenter(normalized.geometry.location);
                         }
 
-                        setStateUsing(autocomplete, place[placeField]);
-                        marker.position = place.geometry.location;
-                        markerLocation = place.geometry.location;
-                        this.setCoordinates(place.geometry.location);
-                        this.updateGeocodeFromAddressComponents(place.address_components);
+                        setStateUsing(autocomplete, normalized[placeField]);
+                        marker.position = normalized.geometry.location;
+                        markerLocation = normalized.geometry.location;
+                        this.setCoordinates(normalized.geometry.location);
+                        this.updateGeocodeFromAddressComponents(normalized.address_components);
                         if (hasPlaceUpdatedUsing) {
-                            placeUpdatedUsing(place);
+                            placeUpdatedUsing(normalized);
                         }
                     });
                 }

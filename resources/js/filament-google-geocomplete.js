@@ -1,5 +1,35 @@
 import { setOptions, importLibrary } from "@googlemaps/js-api-loader";
 
+/**
+ * Convert a `google.maps.places.Place` (new API, camelCase) into the legacy
+ * `PlaceResult` shape (snake_case `address_components`, nested `geometry`,
+ * `name`, `formatted_address`) consumed by this file's existing handlers.
+ * Lets us migrate to PlaceAutocompleteElement without touching the rest of
+ * the codebase.
+ */
+function normalizePlace(place) {
+  if (!place) {
+    return {};
+  }
+
+  const addressComponents = (place.addressComponents || []).map((component) => ({
+    short_name: component.shortText,
+    long_name: component.longText,
+    types: component.types,
+  }));
+
+  return {
+    address_components: addressComponents,
+    formatted_address: place.formattedAddress,
+    name: place.displayName,
+    place_id: place.id,
+    geometry: {
+      location: place.location,
+      viewport: place.viewport,
+    },
+  };
+}
+
 export default function filamentGoogleGeocomplete({
   setStateUsing,
   debug,
@@ -55,24 +85,7 @@ export default function filamentGoogleGeocomplete({
     async createAutocomplete () {
       setOptions({ key: apiKey })
       const {Map} = await importLibrary("maps");
-      const {PlacesService} = await importLibrary("places");
-
-      let fields = [
-        "address_components",
-        "formatted_address",
-        "geometry",
-        "name",
-      ];
-
-      if (!fields.includes(placeField)) {
-        fields.push(placeField);
-      }
-
-      const geocompleteOptions = {
-        fields: fields,
-        strictBounds: false,
-        types: types,
-      };
+      const {PlaceAutocompleteElement} = await importLibrary("places");
 
       if (geoComplete) {
         window.addEventListener(
@@ -88,28 +101,48 @@ export default function filamentGoogleGeocomplete({
           true
         );
 
-        const autocomplete = new google.maps.places.Autocomplete(
-          geoComplete,
-          geocompleteOptions
-        );
-
-        autocomplete.setComponentRestrictions({
-          country: countries,
+        const placeAutocomplete = new PlaceAutocompleteElement({
+          includedRegionCodes: Array.isArray(countries) && countries.length > 0
+            ? countries
+            : undefined,
+          types: Array.isArray(types) && types.length > 0 ? types : undefined,
         });
 
-        autocomplete.addListener("place_changed", () => {
-          const place = autocomplete.getPlace();
+        // Hide the original Livewire-bound input and render the
+        // PlaceAutocompleteElement (a Web Component) in its place.
+        // The hidden input remains in the DOM for state binding.
+        geoComplete.style.display = "none";
+        geoComplete.parentNode.insertBefore(placeAutocomplete, geoComplete);
 
-          if (!place.geometry || !place.geometry.location) {
+        placeAutocomplete.addEventListener("gmp-select", async (event) => {
+          const placePrediction = event.placePrediction;
+          if (!placePrediction) {
+            return;
+          }
+
+          const place = placePrediction.toPlace();
+          await place.fetchFields({
+            fields: [
+              "addressComponents",
+              "formattedAddress",
+              "location",
+              "viewport",
+              "displayName",
+            ],
+          });
+
+          const normalized = normalizePlace(place);
+
+          if (!normalized.geometry || !normalized.geometry.location) {
             window.alert(
-              "No details available for input: '" + place.name + "'"
+              "No details available for input: '" + (normalized.name || "") + "'"
             );
             return;
           }
 
-          this.setLocation(place);
-          this.updateReverseGeocode(place);
-          this.updateLatLng(place);
+          this.setLocation(normalized);
+          this.updateReverseGeocode(normalized);
+          this.updateLatLng(normalized);
         });
 
         const geoLocate = document.getElementById(statePath + "-geolocate");
